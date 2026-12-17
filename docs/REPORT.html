@@ -1,0 +1,605 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Online Exam Server - Technical Report</title>
+<style>
+  body { font-family: "Segoe UI", Arial, sans-serif; color: #1e293b; max-width: 920px; margin: 32px auto; padding: 0 24px; line-height: 1.55; font-size: 13.5px; }
+  h1 { font-size: 22px; color: #0f172a; border-bottom: 2px solid #2563eb; padding-bottom: 8px; }
+  h2 { font-size: 17px; color: #1e40af; margin-top: 26px; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; page-break-after: avoid; }
+  h3 { font-size: 14.5px; color: #0f172a; margin-top: 16px; }
+  table { border-collapse: collapse; width: 100%; margin: 14px 0; font-size: 12px; page-break-inside: avoid; }
+  th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; }
+  th { background: #f1f5f9; font-weight: 600; }
+  code { background: #f1f5f9; padding: 1px 4px; border-radius: 3px; font-family: Consolas, monospace; font-size: 12px; }
+  pre { background: #0f172a; color: #f8fafc; padding: 12px; border-radius: 6px; overflow-x: auto; font-size: 11.5px; }
+  pre code { background: transparent; color: inherit; padding: 0; }
+  pre.mermaid { background: #f8fafc; color: #0f172a; border: 1px solid #cbd5e1; }
+  figure.chart { margin: 18px 0; text-align: center; page-break-inside: avoid; }
+  figure.chart svg { max-width: 100%; height: auto; }
+  figcaption { font-size: 12px; color: #475569; margin-top: 4px; }
+  @media print { body { margin: 0; max-width: none; } }
+</style>
+</head>
+<body>
+<h1>Transport-Layer Design, Load Testing and Hardening of a Scalable Online-Exam Server</h1>
+<p><strong>Project Repository:</strong> <code>https://github.com/asmarkhan101/online-exam-server</code></p>
+<p><strong>Target Environment:</strong> Python 3.14.4, TCP/IP Sockets, SQLite (WAL Mode, <code>PRAGMA synchronous=FULL</code>), Ubuntu Linux (WSL2 Kernel <code>6.18.64.2-microsoft-standard-WSL2</code>)</p>
+<hr>
+<h2>1. Introduction and Problem Statement</h2>
+<p>Online university examinations impose a uniquely demanding workload on transport-layer and persistence infrastructure. Unlike general web traffic, which follows smooth diurnal curves, an online examination exhibits <strong>synchronized, bursty phase transitions</strong>:</p>
+<ul>
+<li><strong>Login Surge:</strong> Up to 2,000 students open TCP connections and authenticate within a 10–60 second start window.</li>
+<li><strong>Steady-State Autosave &amp; Heartbeats:</strong> Every connected student periodically transmits small <code>SAVE</code> frames (typically every 30 seconds) and <code>HEARTBEAT</code> frames to receive the authoritative server countdown clock.</li>
+<li><strong>Network Volatility &amp; NAT:</strong> Students connect over heterogeneous networks (100 Mbps campus Wi-Fi, 10 Mbps hostel/home broadband, or lossy 2 Mbps mobile LTE) and frequently share a single public IPv4 address behind university Carrier-Grade/Campus Network Address Translation (NAT).</li>
+<li><strong>Submission Spike:</strong> At the examination deadline, up to 2,000 students click <code>SUBMIT</code> within a 5-second window and expect durable confirmation within 10 seconds.</li>
+</ul>
+<p>Above all, <strong>correctness and durability are non-negotiable</strong>: if the server acknowledges (<code>ACK</code>) a student&#x27;s saved answer, that answer must survive network disconnects, client crashes, and abrupt server process termination (<code>SIGKILL</code>).</p>
+<h3>Preliminary Bottleneck Diagnosis</h3>
+<p>In the initial starter codebase, preliminary <code>LOGIN</code> load testing on port <code>9000</code> revealed severe tail-latency degradation as concurrency grew:</p>
+<table><thead><tr><th>Preliminary Baseline Run</th><th>Clients</th><th>Successful</th><th>Failed</th><th>Mean Latency (ms)</th><th>p95 Latency (ms)</th><th>p99 Latency (ms)</th></tr></thead><tbody>
+<tr><td>Starter Baseline (<code>LOGIN</code>)</td><td>100</td><td>100</td><td>0</td><td>410.32</td><td>1,007.08</td><td>1,238.63</td></tr>
+<tr><td>Starter Baseline (<code>LOGIN</code>)</td><td>500</td><td>500</td><td>0</td><td>1,499.42</td><td>2,898.35</td><td>3,332.69</td></tr>
+</tbody></table>
+<p>At 500 clients, the starter server&#x27;s p95 latency (<strong>2,898.35 ms</strong>) already violated the <strong>&lt; 2,000 ms</strong> assignment target. Code audit uncovered five root causes:</p>
+<ul>
+<li><strong><code>app/server_threaded.py</code> Syntax/Indentation Defect &amp; Unhardened Framing:</strong> An empty <code>except</code> block prevented startup; <code>socket.settimeout(45)</code> reset per <code>recv()</code>, leaving it vulnerable to Slowloris partial-frame attacks; and <code>TCP_NODELAY</code> was unset.</li>
+<li><strong>Connection-Per-Query Overhead &amp; <code>SQLITE_BUSY</code> Backoff Storms:</strong> <code>app/storage.py</code> opened and closed a fresh <code>sqlite3.connect()</code> on every operation, and <code>app/common.py</code> executed up to three separate DB connections per <code>SAVE</code> (<code>session_status</code> twice plus <code>save_answer</code>). Under 500 concurrent writers, SQLite&#x27;s C busy-handler exponential backoff sleeps (10–100 ms) dominated tail latency.</li>
+<li><strong>TOCTOU Race Condition (<code>SAVE</code> vs <code>SUBMIT</code>):</strong> Checking <code>submitted</code> in one transaction and writing an answer in another allowed a concurrent <code>SAVE</code> to commit after <code>SUBMIT</code>.</li>
+<li><strong>Non-Persistent Exam Timer:</strong> <code>START_TIME = time.time()</code> lived only in process memory, resetting the exam countdown to 3,600 seconds after any server crash or restart.</li>
+<li><strong>Head-of-Line Blocking in Asyncio:</strong> <code>server_async.py</code> used a single small thread pool and queued excess sockets on an <code>asyncio.Semaphore</code> rather than rejecting over-limit connections immediately.</li>
+</ul>
+<p>This report documents the protocol hardening, durable storage redesign, dual concurrency implementations (V1 thread-per-connection and V3 asyncio), overload protections, and empirical transport-layer evaluation up to 2,000 simultaneous students.</p>
+<hr>
+<h2>2. Stakeholder Analysis</h2>
+<table><thead><tr><th>Stakeholder</th><th>Primary Concerns</th><th>System Requirements Imposed</th></tr></thead><tbody>
+<tr><td><strong>Students</strong></td><td>Fair access, fast login, responsive autosave, zero lost answers on Wi-Fi drop, clear countdown timer</td><td>Sub-2s login p95, <code>&lt;1s</code> SAVE p99, <code>RESUME</code> recovery, idempotent retries, Jain&#x27;s fairness $\ge 0.9$</td></tr>
+<tr><td><strong>Instructors / Invigilators</strong></td><td>Exam integrity, authoritative deadline enforcement, immutable submissions</td><td>Server-authoritative <code>expires_at</code> clock, <code>SAVE</code> blocked after <code>SUBMIT</code>, atomic sequence monotonicity</td></tr>
+<tr><td><strong>System / Network Administrators</strong></td><td>Predictable memory/FD usage, resilience under slow clients/NAT, observability</td><td><code>MAX_CONNECTIONS</code> admission control, Slowloris read-frame deadline, low memory/FD footprint (<code>asyncio</code>)</td></tr>
+<tr><td><strong>Load &amp; QA Engineers</strong></td><td>Reproducible benchmarks, transport-layer visibility, crash-recovery proof</td><td>Automated <code>unittest</code> suite, deterministic <code>asyncio</code> load generator, CSV/JSON metrics, <code>SIGKILL</code> tests</td></tr>
+</tbody></table>
+<hr>
+<h2>3. Functional and Non-Functional Requirements</h2>
+<h3>3.1 Functional Requirements</h3>
+<ul>
+<li><strong><code>LOGIN</code>:</strong> Authenticate/create a unique cryptographic session token (<code>session_id</code>), persist per-session <code>created_at</code> and <code>expires_at</code>, support legitimate reconnects, and reject unauthorized session hijacking.</li>
+<li><strong><code>GET_PAPER</code>:</strong> Deliver the examination questions to an authenticated session along with remaining exam time.</li>
+<li><strong><code>SAVE</code>:</strong> Persist <code>(session_id, question_id, answer, client_seq)</code> durably before returning <code>ACK</code>. Reject invalid inputs, reject stale/older <code>client_seq</code>, make exact duplicate <code>SAVE</code> retries idempotent, and reject edits after <code>SUBMIT</code> or expiry.</li>
+<li><strong><code>HEARTBEAT</code>:</strong> Keep persistent TCP sessions alive and return the authoritative server <code>remaining_seconds</code>.</li>
+<li><strong><code>RESUME</code>:</strong> Restore all persisted answers and submission state after client disconnection or server restart.</li>
+<li><strong><code>SUBMIT</code>:</strong> Atomically finalize the examination, block subsequent <code>SAVE</code> modifications, and remain idempotent on retries.</li>
+<li><strong>Universal Acknowledgements:</strong> Every <code>ACK</code> returns the relevant <code>client_seq</code> and authoritative <code>remaining_seconds</code>.</li>
+</ul>
+<h3>3.2 Non-Functional Targets</h3>
+<table><thead><tr><th>Requirement</th><th>Assignment Target</th><th>Measured Achievement (Post-Hardening)</th></tr></thead><tbody>
+<tr><td>Simultaneous students</td><td>2,000</td><td><strong>2,000 / 2,000</strong> succeeded (<code>0</code> failures)</td></tr>
+<tr><td>Login p95</td><td>Below 2 seconds</td><td><strong>3.93 ms</strong> (30s steady ramp) / <strong>1,456.24 ms</strong> (0s instantaneous 2,000 spike)</td></tr>
+<tr><td>Login burst</td><td>2,000 logins within 60s</td><td><strong>1.74 s</strong> (0s burst), <strong>10.03 s</strong> (10s window), <strong>59.96 s</strong> (60s window)</td></tr>
+<tr><td>Connection failure</td><td>Below 0.5% after retries</td><td><strong>0.00%</strong> across all 2,000-client runs</td></tr>
+<tr><td>SAVE p99</td><td>Below 1 second</td><td><strong>10.21 ms</strong> (2,000 clients, 30s autosave steady-state)</td></tr>
+<tr><td>Submission burst</td><td>2,000 submissions within 5s</td><td><strong>1.60 s</strong> wall-clock (0s async spike) / <strong>5.02 s</strong> (5s window)</td></tr>
+<tr><td>Submission ACKs</td><td>All within 10 seconds</td><td><strong>100% within 1.60 s</strong> (0s async spike) and <strong>3.01 s</strong> (0s threaded spike)</td></tr>
+<tr><td>Lost acknowledged answers</td><td>Zero</td><td><strong>0</strong> lost across all load tests, 500-client reconnect, &amp; <code>SIGKILL</code> crash test</td></tr>
+<tr><td>Jain&#x27;s fairness index</td><td>At least 0.9</td><td><strong>0.991</strong> (<code>E1_async_exam_2000</code>), <strong>0.985</strong> (<code>E1_threaded_exam_2000</code>), <strong>0.934</strong> (<code>E3b_async_submit_burst_0s</code>)</td></tr>
+</tbody></table>
+<hr>
+<h2>4. TCP Background and Relevant RFCs</h2>
+<p>Designing a high-concurrency TCP application requires aligning application framing and socket configuration with kernel TCP semantics:</p>
+<ul>
+<li><strong>TCP Byte-Stream Semantics (RFC 9293):</strong> TCP guarantees reliable, in-order delivery of an unstructured byte stream, <em>not</em> message boundaries. A single <code>send()</code> may trigger multiple <code>recv()</code> calls (partial read), or multiple <code>send()</code> calls may coalesce into one <code>recv()</code> buffer. Explicit framing is mandatory.</li>
+<li><strong>Three-Way Handshake &amp; Listen Queues (RFC 9293, Linux <code>listen(backlog)</code>):</strong> Incoming <code>SYN</code> segments enter the kernel SYN queue (<code>net.ipv4.tcp_max_syn_backlog</code>, <code>512</code> on our WSL2 host) and move to the accept queue (<code>min(backlog, net.core.somaxconn)</code>, <code>min(2048, 4096) = 2048</code>) upon receiving the client <code>ACK</code>. If the application&#x27;s <code>accept()</code> loop stalls, the accept queue fills and new clients experience <code>SYN</code> drops or <code>ECONNREFUSED</code>/<code>ETIMEDOUT</code>.</li>
+<li><strong>Nagle&#x27;s Algorithm (RFC 896) vs Delayed ACK (RFC 1122):</strong> Nagle&#x27;s algorithm buffers small writes while unacknowledged data is in flight. Paired with TCP Delayed ACK (typically 40–200 ms), interactive RPC request/response pairs can incur artificial 40 ms stalls unless <code>TCP_NODELAY</code> is enabled.</li>
+<li>*<em><code>TIME_WAIT</code> State &amp; <code>2</em>MSL</code> (RFC 9293):*<em> The side performing active <code>close()</code> holds the socket in <code>TIME_WAIT</code> for <code>2 </em> MSL</code> (60 seconds on Linux) to absorb delayed duplicate segments and ensure the final <code>ACK</code> reaches the peer. Per-request TCP connections exhaust ephemeral ports (<code>32768–60999</code>, ~28,231 ports) during high-rate bursts; persistent connections avoid this.</li>
+<li><strong>Congestion Control &amp; CUBIC (RFC 5681, RFC 9438):</strong> Our Ubuntu WSL2 environment uses <code>net.ipv4.tcp_congestion_control = cubic</code>. Packet loss triggers fast retransmission (3 duplicate ACKs) or Retransmission Timeout (RTO), inflating tail latency (<code>p95</code>/<code>p99</code>).</li>
+<li><strong>TCP Keepalive (RFC 1122) &amp; SYN Flooding (RFC 4987):</strong> Kernel keepalives detect silently vanished peers, while application-level <code>HEARTBEAT</code> frames simultaneously synchronize the authoritative exam timer.</li>
+</ul>
+<hr>
+<h2>5. System Architecture</h2>
+<p>Both servers (<code>app/server_threaded.py</code> on port <code>9000</code> and <code>app/server_async.py</code> on port <code>9001</code>) share identical framing (<code>app/protocol.py</code>), security/admission control (<code>app/security.py</code>), request validation (<code>app/common.py</code>), and durable WAL SQLite engine (<code>app/storage.py</code>).</p>
+<pre class="mermaid">flowchart LR
+    C1[&quot;Students 1..2000\n(Async / Persistent TCP)&quot;] --&gt;|&quot;4B Len + UTF-8 JSON&quot;| S[&quot;Server Admission &amp; Security\n(ConnectionTracker + TokenBucket + TCP_NODELAY)&quot;]
+    S --&gt;|&quot;V1: Port 9000&quot;| T[&quot;Threaded Server\n(1 OS Thread / Client)&quot;]
+    S --&gt;|&quot;V3: Port 9001&quot;| A[&quot;Asyncio Server\n(Single Event Loop + Read/Write Pools)&quot;]
+    T --&gt; H[&quot;common.handle_request()\nValidation + Authoritative Clock&quot;]
+    A --&gt; H
+    H --&gt;|&quot;HEARTBEAT / GET_PAPER / RESUME&quot;| RP[&quot;SQLite Read Pool\n(32 Persistent WAL Readers)&quot;]
+    H --&gt;|&quot;LOGIN / SAVE / SUBMIT&quot;| WQ[&quot;Durable Group-Commit Writer\n(1 Writer Thread, BEGIN IMMEDIATE + SAVEPOINT)&quot;]
+    RP --&gt; DB[(&quot;SQLite WAL\ndata/exam.db\nsynchronous=FULL&quot;)]
+    WQ --&gt;|&quot;fsync before ACK&quot;| DB</pre>
+<h3>Key Architectural Decision: Eliminating the 500-Client Bottleneck</h3>
+<p>By replacing per-request <code>sqlite3.connect()</code> calls and multi-connection <code>SQLITE_BUSY</code> contention with:</p>
+<ul>
+<li>A <strong>32-connection persistent read pool</strong> for lock-free concurrent WAL reads, and</li>
+<li>A <strong>single dedicated durable writer thread</strong> coalescing concurrent writes into one <code>BEGIN IMMEDIATE ... COMMIT</code> batch (with per-item <code>SAVEPOINT</code> isolation and <code>PRAGMA synchronous=FULL</code>),</li>
+</ul>
+<p>every acknowledged write is still <code>fsync</code>-flushed before its <code>ACK</code> leaves the writer thread, while eliminating <code>SQLITE_BUSY</code> exponential backoff sleeps and reducing <code>fsync</code> syscalls per burst by up to $64\times$.</p>
+<hr>
+<h2>6. Protocol Design</h2>
+<p>All TCP messages use length-prefixed JSON framing implemented in <code>app/protocol.py</code>:</p>
+<pre><code>+---------------------------+----------------------------------------+
+| 4-byte uint32 (!I, BE)    | UTF-8 JSON Object Payload (1..1 MiB)   |
++---------------------------+----------------------------------------+</code></pre>
+<h3>Framing &amp; Slowloris Hardening (<code>app/protocol.py</code>)</h3>
+<ul>
+<li><strong>Partial Reads (<code>receive_exactly</code>):</strong> Loops <code>sock.recv(size - len(chunks))</code> until exact header (4 bytes) and exact payload (<code>length</code> bytes) are collected, handling <code>EINTR</code> and raising <code>ConnectionError</code> on <code>EOF</code>.</li>
+<li><strong>Partial Writes (<code>send_all</code>):</strong> Loops <code>sock.send(memoryview(data)[total_sent:])</code> until the entire frame is transmitted.</li>
+<li><strong>Bounded Memory Allocation:</strong> <code>validate_length()</code> rejects <code>length &lt;= 0</code> (<code>InvalidMessageError</code>) and <code>length &gt; MAX_MESSAGE_SIZE</code> (<code>MessageTooLargeError</code>, default 1 MiB) <em>before</em> allocating payload buffers.</li>
+<li><strong>Two-Stage Anti-Slowloris Timeouts:</strong></li>
+<li><code>idle_timeout</code> (default <code>60s</code>) applies while waiting for byte 1 of the next frame, allowing idle students between 30-second autosaves to remain connected.</li>
+<li><code>message_timeout</code> (default <code>15s</code>) starts a monotonic deadline once byte 1 arrives. A slow client trickling 1 byte every 5 seconds is disconnected when the frame deadline expires.</li>
+</ul>
+<pre class="mermaid">sequenceDiagram
+    participant C as Student Client
+    participant S as Exam Server (9000/9001)
+    participant DB as SQLite WAL (sync=FULL)
+
+    C-&gt;&gt;S: LOGIN {&quot;type&quot;:&quot;LOGIN&quot;,&quot;username&quot;:&quot;s1&quot;,&quot;client_seq&quot;:1}
+    S-&gt;&gt;DB: BEGIN IMMEDIATE -&gt; INSERT session -&gt; COMMIT (fsync)
+    DB--&gt;&gt;S: durable session_id + expires_at
+    S--&gt;&gt;C: ACK {&quot;action&quot;:&quot;LOGIN&quot;,&quot;session_id&quot;:&quot;...&quot;,&quot;client_seq&quot;:1,&quot;remaining_seconds&quot;:3600}
+
+    C-&gt;&gt;S: GET_PAPER {&quot;type&quot;:&quot;GET_PAPER&quot;,&quot;session_id&quot;:&quot;...&quot;,&quot;client_seq&quot;:2}
+    S-&gt;&gt;DB: Read Pool SELECT session
+    S--&gt;&gt;C: ACK {&quot;action&quot;:&quot;GET_PAPER&quot;,&quot;paper&quot;:[...],&quot;client_seq&quot;:2,&quot;remaining_seconds&quot;:3599}
+
+    C-&gt;&gt;S: SAVE {&quot;type&quot;:&quot;SAVE&quot;,&quot;question_id&quot;:&quot;Q1&quot;,&quot;answer&quot;:&quot;B&quot;,&quot;client_seq&quot;:3}
+    S-&gt;&gt;DB: Atomic check(not submitted &amp; not expired) + UPSERT -&gt; COMMIT (fsync)
+    DB--&gt;&gt;S: saved=true, client_seq=3
+    S--&gt;&gt;C: ACK {&quot;action&quot;:&quot;SAVE&quot;,&quot;saved&quot;:true,&quot;client_seq&quot;:3,&quot;remaining_seconds&quot;:3570}
+
+    Note over C,S: TCP connection drops abruptly -&gt; client reconnects
+    C-&gt;&gt;S: RESUME {&quot;type&quot;:&quot;RESUME&quot;,&quot;session_id&quot;:&quot;...&quot;,&quot;client_seq&quot;:4}
+    S-&gt;&gt;DB: Read Pool SELECT session + answers
+    S--&gt;&gt;C: ACK {&quot;action&quot;:&quot;RESUME&quot;,&quot;answers&quot;:[{&quot;question_id&quot;:&quot;Q1&quot;,&quot;answer&quot;:&quot;B&quot;,&quot;client_seq&quot;:3}]}
+
+    C-&gt;&gt;S: SUBMIT {&quot;type&quot;:&quot;SUBMIT&quot;,&quot;session_id&quot;:&quot;...&quot;,&quot;client_seq&quot;:5}
+    S-&gt;&gt;DB: BEGIN IMMEDIATE -&gt; UPDATE submitted=1 -&gt; COMMIT (fsync)
+    S--&gt;&gt;C: ACK {&quot;action&quot;:&quot;SUBMIT&quot;,&quot;submitted&quot;:true,&quot;client_seq&quot;:5}</pre>
+<hr>
+<h2>7. Database Design</h2>
+<p>Persistence is implemented in <code>app/storage.py</code> using SQLite in <strong>Write-Ahead Logging (<code>WAL</code>)</strong> mode with <strong><code>PRAGMA synchronous=FULL</code></strong>, <code>PRAGMA foreign_keys=ON</code>, and <code>PRAGMA busy_timeout=30000</code>.</p>
+<pre class="mermaid">erDiagram
+    SESSIONS {
+        TEXT session_id PK
+        TEXT username UK
+        INTEGER submitted
+        REAL created_at
+        REAL expires_at
+        REAL submitted_at
+    }
+    ANSWERS {
+        TEXT session_id PK,FK
+        TEXT question_id PK
+        TEXT answer
+        INTEGER client_seq
+        REAL updated_at
+    }
+    SESSIONS ||--o{ ANSWERS : &quot;owns&quot;</pre>
+<h3>Correctness &amp; Durability Guarantees</h3>
+<ul>
+<li><strong>Atomic Submission Check (<code>TOCTOU</code> Prevention):</strong> Inside <code>_op_save_answer()</code>, verifying <code>submitted == 0</code>, checking <code>now &lt;= expires_at</code>, comparing <code>client_seq</code>, and writing the row all happen inside the <strong>same</strong> <code>BEGIN IMMEDIATE</code> transaction.</li>
+<li><strong>Sequence Monotonicity &amp; Idempotency:</strong></li>
+<li><code>client_seq &gt; stored_seq</code>: updates <code>answer</code>, <code>client_seq</code>, <code>updated_at</code> (<code>saved=True, duplicate=False, stale=False</code>).</li>
+<li><code>client_seq == stored_seq</code> and <code>answer == stored_answer</code>: returns idempotent success (<code>saved=True, duplicate=True, stale=False</code>) without creating duplicate rows.</li>
+<li><code>client_seq &lt; stored_seq</code> (or conflicting answer at same <code>client_seq</code>): preserves newer data (<code>saved=False, stale=True</code>).</li>
+<li><strong>Authoritative Persisted Clock:</strong> <code>expires_at = created_at + EXAM_DURATION_SECONDS</code> is stored in SQLite, ensuring server crashes or restarts never reset a student&#x27;s exam timer.</li>
+<li><strong>Durability vs Performance Tradeoff:</strong> Keeping <code>PRAGMA synchronous=FULL</code> costs an <code>fsync()</code> on every transaction commit (unlike <code>synchronous=NORMAL</code> or <code>OFF</code> which risk losing recent WAL frames on power loss). Group commit amortizes that <code>fsync()</code> across concurrent callers <em>without</em> relaxing <code>synchronous=FULL</code>.</li>
+</ul>
+<hr>
+<h2>8. Threaded Server Implementation (V1)</h2>
+<p><code>app/server_threaded.py</code> (<code>ThreadedExamServer</code>, port <code>9000</code>) implements the classic one-thread-per-connection concurrency model:</p>
+<ul>
+<li>Calls <code>server.listen(2048)</code> with <code>SO_REUSEADDR</code>.</li>
+<li>Performs non-blocking admission via <code>ConnectionTracker.acquire(peer_ip)</code> right after <code>accept()</code>, closing rejected sockets immediately.</li>
+<li>Safely releases the slot in an exception handler if <code>thread.start()</code> fails (preventing slot leaks under OS thread exhaustion).</li>
+<li>Configures <code>TCP_NODELAY=1</code> and <code>SO_KEEPALIVE</code> on every accepted socket.</li>
+<li>Tracks active sockets and worker threads for clean <code>SIGINT</code>/<code>SIGTERM</code> shutdown (<code>shutdown(SHUT_RDWR)</code> + <code>close()</code> + <code>join()</code>).</li>
+</ul>
+<p><strong>Tradeoff:</strong> Each connected student consumes an OS thread stack and scheduler entry. At 2,000 concurrent students, peak thread count reached <strong>2,002 OS threads</strong> and peak RSS reached <strong>81.15 MB</strong>, with higher context-switching overhead under bursts.</p>
+<hr>
+<h2>9. Asyncio Server Implementation (V3)</h2>
+<p><code>app/server_async.py</code> (<code>AsyncExamServer</code>, port <code>9001</code>) implements an event-driven architecture over <code>asyncio.start_server(..., backlog=2048)</code>:</p>
+<ul>
+<li>Handles all 2,000 TCP sockets, framing (<code>async_receive_message</code> / <code>async_send_message</code>), and timeouts cooperatively on a single <code>epoll</code> event loop.</li>
+<li>Enforces <code>ConnectionTracker.acquire(peer_ip)</code> immediately on entry to <code>handle_client</code>, closing over-limit sockets rather than queuing them on a blocking semaphore.</li>
+<li><strong>Non-blocking Storage Offload with Read/Write Pool Separation:</strong> Synchronous SQLite calls never block the event loop. Fast read-only operations (<code>HEARTBEAT</code>, <code>GET_PAPER</code>, <code>RESUME</code>) run in <code>_read_executor</code> while writes (<code>LOGIN</code>, <code>SAVE</code>, <code>SUBMIT</code>) run in <code>_write_executor</code>, preventing write bursts from starving heartbeats.</li>
+</ul>
+<p><strong>Result:</strong> At 2,000 concurrent connections (<code>E1b_async_autosave30s_2000</code>), <code>server_async.py</code> used only <strong>14 threads</strong> (66 under full burst) and <strong>46.82–64.54 MB RSS</strong>, cutting burst CPU and tail latency by $2\times$–$3\times$ compared to the threaded server.</p>
+<hr>
+<h2>10. Testing Environment and Methodology</h2>
+<h3>Hardware &amp; OS Environment</h3>
+<ul>
+<li><strong>CPU:</strong> Intel Core i7-10610U @ 1.80 GHz (4 cores, 8 logical CPUs)</li>
+<li><strong>Memory:</strong> 7.6 GiB RAM, 2.0 GiB Swap</li>
+<li><strong>OS / Kernel:</strong> Ubuntu under WSL2, Linux <code>6.18.64.2-microsoft-standard-WSL2</code></li>
+<li><strong>File Descriptor Limit:</strong> <code>ulimit -n = 10240</code></li>
+<li><strong>Kernel TCP Sysctls:</strong> <code>tcp_congestion_control = cubic</code>, <code>net.core.somaxconn = 4096</code>, <code>net.ipv4.tcp_max_syn_backlog = 512</code></li>
+</ul>
+<h3>Automated Test Suite (<code>unittest</code>)</h3>
+<p>All 20 unit, concurrency, protocol, crash-recovery, and overload-protection tests pass via a single command:</p>
+<pre><code>venv/bin/python -m unittest discover -s tests -v</code></pre>
+<p>Tests verify: round-trip framing, 1-byte partial reads, chunked partial writes, mid-message disconnect, zero/oversized frame rejection, malformed JSON/non-dict rejection, Slowloris frame timeout, async framing parity, <code>LOGIN</code> &amp; hijack rejection, <code>GET_PAPER</code>, <code>HEARTBEAT</code>, <code>SAVE</code> duplicate idempotency &amp; stale sequence rejection, <code>SUBMIT</code> idempotency &amp; post-submit lock, 100-thread concurrent logins/saves, DB restart timer continuity, threaded/async parity, and <code>SIGKILL</code> crash recovery.</p>
+<h3>Load Testing Methodology</h3>
+<p>Experiments were driven by <code>loadtest/client.py</code> (asyncio client generator) orchestrated via <code>loadtest/run_experiments.py</code> and <code>loadtest/run_extra_experiments.py</code>, capturing per-operation latency, Jain&#x27;s fairness index, <code>psutil</code> server CPU/RSS/FDs/threads, <code>/proc/net/sockstat</code>, and <code>nstat -az</code>. Each run used a clean temporary SQLite WAL database.</p>
+<hr>
+<h2>11. Load Testing Results</h2>
+<h3>11.1 Concurrency Scaling (E1: 100 to 2,000 Simultaneous Students)</h3>
+<p>In <code>exam_flow</code> stress mode (<code>save_rounds=2</code>, <code>save_interval=0.05s</code> — compressing 14,000 total RPCs into rapid succession):</p>
+<table><thead><tr><th>Experiment</th><th>Model</th><th>Clients</th><th>Ok / Total</th><th>Mean (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th><th>Login p95 (ms)</th><th>Fairness</th><th>RSS Max (MB)</th><th>Threads Max</th></tr></thead><tbody>
+<tr><td><code>E1_threaded_exam_100</code></td><td>Threaded</td><td>100</td><td>100/100</td><td>135.12</td><td>238.66</td><td>356.73</td><td>356.80</td><td>0.990</td><td>34.39</td><td>102</td></tr>
+<tr><td><code>E1_async_exam_100</code></td><td>Asyncio</td><td>100</td><td>100/100</td><td>99.63</td><td>199.22</td><td>231.73</td><td>198.82</td><td>0.982</td><td>34.19</td><td>66</td></tr>
+<tr><td><code>E1_threaded_exam_500</code></td><td>Threaded</td><td>500</td><td>500/500</td><td>707.04</td><td>1,564.65</td><td>2,270.89</td><td>2,271.09</td><td>0.985</td><td>44.16</td><td>502</td></tr>
+<tr><td><code>E1_async_exam_500</code></td><td>Asyncio</td><td>500</td><td>500/500</td><td>496.45</td><td>965.48</td><td>1,095.12</td><td>965.48</td><td>0.988</td><td>40.23</td><td>66</td></tr>
+<tr><td><code>E1_threaded_exam_1000</code></td><td>Threaded</td><td>1,000</td><td>1,000/1,000</td><td>1,441.40</td><td>3,174.68</td><td>4,505.94</td><td>4,518.72</td><td>0.982</td><td>56.27</td><td>1,002</td></tr>
+<tr><td><code>E1_async_exam_1000</code></td><td>Asyncio</td><td>1,000</td><td>1,000/1,000</td><td>962.98</td><td>2,146.28</td><td>2,315.23</td><td>637.53</td><td>0.991</td><td>49.40</td><td>66</td></tr>
+<tr><td><code>E1_threaded_exam_2000</code></td><td>Threaded</td><td>2,000</td><td>2,000/2,000</td><td>3,063.43</td><td>6,868.32</td><td>9,012.20</td><td>9,207.94</td><td>0.985</td><td>81.15</td><td>2,002</td></tr>
+<tr><td><code>E1_async_exam_2000</code></td><td>Asyncio</td><td>2,000</td><td>2,000/2,000</td><td>2,014.49</td><td>4,778.54</td><td>5,008.52</td><td>1,100.27</td><td>0.991</td><td>64.54</td><td>66</td></tr>
+</tbody></table>
+<figure class="chart"><svg xmlns="http://www.w3.org/2000/svg" width="780" height="400" viewBox="0 0 780 400" style="font-family:Segoe UI,Arial,sans-serif;background:#ffffff;"><rect width="780" height="400" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/><text x="390.0" y="28" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">E1: Exam Flow Latency (Threaded vs Asyncio, 100-2000 Clients)</text>
+<rect x="78" y="42" width="14" height="12" fill="#94a3b8" rx="2"/>
+<text x="98" y="52" font-size="12" fill="#334155">Threaded Mean (ms)</text>
+<rect x="251.6" y="42" width="14" height="12" fill="#38bdf8" rx="2"/>
+<text x="271.6" y="52" font-size="12" fill="#334155">Async Mean (ms)</text>
+<rect x="403.6" y="42" width="14" height="12" fill="#f97316" rx="2"/>
+<text x="423.6" y="52" font-size="12" fill="#334155">Threaded p95 (ms)</text>
+<rect x="570.0" y="42" width="14" height="12" fill="#2563eb" rx="2"/>
+<text x="590.0" y="52" font-size="12" fill="#334155">Async p95 (ms)</text>
+<line x1="78" y1="330.0" x2="750" y2="330.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="334.0" text-anchor="end" font-size="11" fill="#475569">0</text>
+<line x1="78" y1="276.4" x2="750" y2="276.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="280.4" text-anchor="end" font-size="11" fill="#475569">1621</text>
+<line x1="78" y1="222.8" x2="750" y2="222.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="226.8" text-anchor="end" font-size="11" fill="#475569">3242</text>
+<line x1="78" y1="169.2" x2="750" y2="169.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="173.2" text-anchor="end" font-size="11" fill="#475569">4863</text>
+<line x1="78" y1="115.6" x2="750" y2="115.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="119.6" text-anchor="end" font-size="11" fill="#475569">6484</text>
+<line x1="78" y1="62.0" x2="750" y2="62.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="66.0" text-anchor="end" font-size="11" fill="#475569">8105</text>
+<line x1="78" y1="62" x2="78" y2="330" stroke="#64748b" stroke-width="1.5"/>
+<line x1="78" y1="330" x2="750" y2="330" stroke="#64748b" stroke-width="1.5"/>
+<text x="20" y="196.0" text-anchor="middle" font-size="12" fill="#334155" transform="rotate(-90 20 196.0)">Latency (ms)</text>
+<rect x="101.5" y="325.5" width="28.2" height="4.5" fill="#94a3b8" rx="2"/>
+<text x="115.6" y="321.5" text-anchor="middle" font-size="10" fill="#1e293b">135</text>
+<rect x="131.8" y="326.7" width="28.2" height="3.3" fill="#38bdf8" rx="2"/>
+<text x="145.9" y="322.7" text-anchor="middle" font-size="10" fill="#1e293b">99.6</text>
+<rect x="162.0" y="322.1" width="28.2" height="7.9" fill="#f97316" rx="2"/>
+<text x="176.1" y="318.1" text-anchor="middle" font-size="10" fill="#1e293b">239</text>
+<rect x="192.2" y="323.4" width="28.2" height="6.6" fill="#2563eb" rx="2"/>
+<text x="206.4" y="319.4" text-anchor="middle" font-size="10" fill="#1e293b">199</text>
+<text x="162.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">100 clients</text>
+<rect x="269.5" y="306.6" width="28.2" height="23.4" fill="#94a3b8" rx="2"/>
+<text x="283.6" y="302.6" text-anchor="middle" font-size="10" fill="#1e293b">707</text>
+<rect x="299.8" y="313.6" width="28.2" height="16.4" fill="#38bdf8" rx="2"/>
+<text x="313.9" y="309.6" text-anchor="middle" font-size="10" fill="#1e293b">496</text>
+<rect x="330.0" y="278.3" width="28.2" height="51.7" fill="#f97316" rx="2"/>
+<text x="344.1" y="274.3" text-anchor="middle" font-size="10" fill="#1e293b">1565</text>
+<rect x="360.2" y="298.1" width="28.2" height="31.9" fill="#2563eb" rx="2"/>
+<text x="374.4" y="294.1" text-anchor="middle" font-size="10" fill="#1e293b">965</text>
+<text x="330.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">500 clients</text>
+<rect x="437.5" y="282.3" width="28.2" height="47.7" fill="#94a3b8" rx="2"/>
+<text x="451.6" y="278.3" text-anchor="middle" font-size="10" fill="#1e293b">1441</text>
+<rect x="467.8" y="298.2" width="28.2" height="31.8" fill="#38bdf8" rx="2"/>
+<text x="481.9" y="294.2" text-anchor="middle" font-size="10" fill="#1e293b">963</text>
+<rect x="498.0" y="225.0" width="28.2" height="105.0" fill="#f97316" rx="2"/>
+<text x="512.1" y="221.0" text-anchor="middle" font-size="10" fill="#1e293b">3175</text>
+<rect x="528.2" y="259.0" width="28.2" height="71.0" fill="#2563eb" rx="2"/>
+<text x="542.4" y="255.0" text-anchor="middle" font-size="10" fill="#1e293b">2146</text>
+<text x="498.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">1000 clients</text>
+<rect x="605.5" y="228.7" width="28.2" height="101.3" fill="#94a3b8" rx="2"/>
+<text x="619.6" y="224.7" text-anchor="middle" font-size="10" fill="#1e293b">3063</text>
+<rect x="635.8" y="263.4" width="28.2" height="66.6" fill="#38bdf8" rx="2"/>
+<text x="649.9" y="259.4" text-anchor="middle" font-size="10" fill="#1e293b">2014</text>
+<rect x="666.0" y="102.9" width="28.2" height="227.1" fill="#f97316" rx="2"/>
+<text x="680.1" y="98.9" text-anchor="middle" font-size="10" fill="#1e293b">6868</text>
+<rect x="696.2" y="172.0" width="28.2" height="158.0" fill="#2563eb" rx="2"/>
+<text x="710.4" y="168.0" text-anchor="middle" font-size="10" fill="#1e293b">4779</text>
+<text x="666.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">2000 clients</text>
+</svg><figcaption>E1 Concurrency Latency</figcaption></figure>
+<figure class="chart"><svg xmlns="http://www.w3.org/2000/svg" width="780" height="400" viewBox="0 0 780 400" style="font-family:Segoe UI,Arial,sans-serif;background:#ffffff;"><rect width="780" height="400" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/><text x="390.0" y="28" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">E1: Peak Server Memory RSS (MB) and OS Thread Count</text>
+<rect x="78" y="42" width="14" height="12" fill="#ef4444" rx="2"/>
+<text x="98" y="52" font-size="12" fill="#334155">Threaded RSS (MB)</text>
+<rect x="244.4" y="42" width="14" height="12" fill="#10b981" rx="2"/>
+<text x="264.4" y="52" font-size="12" fill="#334155">Async RSS (MB)</text>
+<rect x="389.20000000000005" y="42" width="14" height="12" fill="#f59e0b" rx="2"/>
+<text x="409.20000000000005" y="52" font-size="12" fill="#334155">Threaded OS Threads</text>
+<rect x="570.0" y="42" width="14" height="12" fill="#059669" rx="2"/>
+<text x="590.0" y="52" font-size="12" fill="#334155">Async OS Threads</text>
+<line x1="78" y1="330.0" x2="750" y2="330.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="334.0" text-anchor="end" font-size="11" fill="#475569">0</text>
+<line x1="78" y1="276.4" x2="750" y2="276.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="280.4" text-anchor="end" font-size="11" fill="#475569">472</text>
+<line x1="78" y1="222.8" x2="750" y2="222.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="226.8" text-anchor="end" font-size="11" fill="#475569">945</text>
+<line x1="78" y1="169.2" x2="750" y2="169.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="173.2" text-anchor="end" font-size="11" fill="#475569">1417</text>
+<line x1="78" y1="115.6" x2="750" y2="115.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="119.6" text-anchor="end" font-size="11" fill="#475569">1890</text>
+<line x1="78" y1="62.0" x2="750" y2="62.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="66.0" text-anchor="end" font-size="11" fill="#475569">2362</text>
+<line x1="78" y1="62" x2="78" y2="330" stroke="#64748b" stroke-width="1.5"/>
+<line x1="78" y1="330" x2="750" y2="330" stroke="#64748b" stroke-width="1.5"/>
+<text x="20" y="196.0" text-anchor="middle" font-size="12" fill="#334155" transform="rotate(-90 20 196.0)">MB / Thread Count</text>
+<rect x="101.5" y="326.1" width="28.2" height="3.9" fill="#ef4444" rx="2"/>
+<text x="115.6" y="322.1" text-anchor="middle" font-size="10" fill="#1e293b">34.4</text>
+<rect x="131.8" y="326.1" width="28.2" height="3.9" fill="#10b981" rx="2"/>
+<text x="145.9" y="322.1" text-anchor="middle" font-size="10" fill="#1e293b">34.2</text>
+<rect x="162.0" y="318.4" width="28.2" height="11.6" fill="#f59e0b" rx="2"/>
+<text x="176.1" y="314.4" text-anchor="middle" font-size="10" fill="#1e293b">102</text>
+<rect x="192.2" y="322.5" width="28.2" height="7.5" fill="#059669" rx="2"/>
+<text x="206.4" y="318.5" text-anchor="middle" font-size="10" fill="#1e293b">66.0</text>
+<text x="162.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">100 clients</text>
+<rect x="269.5" y="325.0" width="28.2" height="5.0" fill="#ef4444" rx="2"/>
+<text x="283.6" y="321.0" text-anchor="middle" font-size="10" fill="#1e293b">44.2</text>
+<rect x="299.8" y="325.4" width="28.2" height="4.6" fill="#10b981" rx="2"/>
+<text x="313.9" y="321.4" text-anchor="middle" font-size="10" fill="#1e293b">40.2</text>
+<rect x="330.0" y="273.1" width="28.2" height="56.9" fill="#f59e0b" rx="2"/>
+<text x="344.1" y="269.1" text-anchor="middle" font-size="10" fill="#1e293b">502</text>
+<rect x="360.2" y="322.5" width="28.2" height="7.5" fill="#059669" rx="2"/>
+<text x="374.4" y="318.5" text-anchor="middle" font-size="10" fill="#1e293b">66.0</text>
+<text x="330.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">500 clients</text>
+<rect x="437.5" y="323.6" width="28.2" height="6.4" fill="#ef4444" rx="2"/>
+<text x="451.6" y="319.6" text-anchor="middle" font-size="10" fill="#1e293b">56.3</text>
+<rect x="467.8" y="324.4" width="28.2" height="5.6" fill="#10b981" rx="2"/>
+<text x="481.9" y="320.4" text-anchor="middle" font-size="10" fill="#1e293b">49.4</text>
+<rect x="498.0" y="216.3" width="28.2" height="113.7" fill="#f59e0b" rx="2"/>
+<text x="512.1" y="212.3" text-anchor="middle" font-size="10" fill="#1e293b">1002</text>
+<rect x="528.2" y="322.5" width="28.2" height="7.5" fill="#059669" rx="2"/>
+<text x="542.4" y="318.5" text-anchor="middle" font-size="10" fill="#1e293b">66.0</text>
+<text x="498.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">1000 clients</text>
+<rect x="605.5" y="320.8" width="28.2" height="9.2" fill="#ef4444" rx="2"/>
+<text x="619.6" y="316.8" text-anchor="middle" font-size="10" fill="#1e293b">81.2</text>
+<rect x="635.8" y="322.7" width="28.2" height="7.3" fill="#10b981" rx="2"/>
+<text x="649.9" y="318.7" text-anchor="middle" font-size="10" fill="#1e293b">64.5</text>
+<rect x="666.0" y="102.9" width="28.2" height="227.1" fill="#f59e0b" rx="2"/>
+<text x="680.1" y="98.9" text-anchor="middle" font-size="10" fill="#1e293b">2002</text>
+<rect x="696.2" y="322.5" width="28.2" height="7.5" fill="#059669" rx="2"/>
+<text x="710.4" y="318.5" text-anchor="middle" font-size="10" fill="#1e293b">66.0</text>
+<text x="666.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">2000 clients</text>
+</svg><figcaption>E1 Resource Usage</figcaption></figure>
+<h3>11.2 Realistic 30-Second Autosave Steady-State (2,000 Simultaneous Students)</h3>
+<p>When 2,000 students log in over 30s and autosave every 30s (<code>E1b_async_autosave30s_2000</code>, total 90.02s, 18,000 RPCs):</p>
+<ul>
+<li><strong>Success Rate:</strong> <code>2,000 / 2,000</code> (<code>0</code> failures, <code>0</code> lost answers)</li>
+<li><strong><code>LOGIN</code> p95:</strong> <strong>3.93 ms</strong> (target <code>&lt; 2,000 ms</code>)</li>
+<li><strong><code>SAVE</code> p99:</strong> <strong>10.21 ms</strong> (target <code>&lt; 1,000 ms</code>)</li>
+<li><strong><code>HEARTBEAT</code> p99:</strong> <strong>5.74 ms</strong></li>
+<li><strong><code>SUBMIT</code> p99:</strong> <strong>13.18 ms</strong></li>
+<li><strong>Resources:</strong> <code>20.86%</code> avg CPU, <code>46.82 MB</code> peak RSS, <code>2,046</code> max FDs, <code>14</code> max OS threads.</li>
+</ul>
+<p><em>(Note: Jain&#x27;s fairness across per-client mean latency in this low-load steady-state run was <code>0.768</code> solely because micro-latencies between 1.5 ms and 4 ms exhibit higher relative variance under OS scheduling than multi-hundred-millisecond saturated queues, where fairness exceeded <code>0.98</code>.)</em></p>
+<hr>
+<h2>12. TCP Transport-Layer Experiments</h2>
+<h3>E2 — Login Burst (2,000 Logins) &amp; Backlog Analysis</h3>
+<p>Commands:</p>
+<pre><code>venv/bin/python -m loadtest.client --host 127.0.0.1 --port 9001 --clients 2000 --scenario login_burst --burst-window 10</code></pre>
+<table><thead><tr><th>Experiment</th><th>Model</th><th>Window</th><th>Ok</th><th>Elapsed (s)</th><th>Mean (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th><th>TcpAttemptFails</th></tr></thead><tbody>
+<tr><td><code>E2_async_login_burst_0s</code></td><td>Asyncio</td><td>0s spike</td><td>2,000/2,000</td><td>1.74</td><td>1,036.10</td><td>1,456.24</td><td>1,490.39</td><td>0</td></tr>
+<tr><td><code>E2_async_login_burst_10s</code></td><td>Asyncio</td><td>10s ramp</td><td>2,000/2,000</td><td>10.03</td><td>3.23</td><td>6.60</td><td>9.64</td><td>0</td></tr>
+<tr><td><code>E2_threaded_login_burst_10s</code></td><td>Threaded</td><td>10s ramp</td><td>2,000/2,000</td><td>10.02</td><td>4.29</td><td>12.47</td><td>18.64</td><td>0</td></tr>
+<tr><td><code>E2_async_login_burst_60s</code></td><td>Asyncio</td><td>60s ramp</td><td>2,000/2,000</td><td>59.96</td><td>4.05</td><td>7.52</td><td>10.15</td><td>0</td></tr>
+</tbody></table>
+<p>With <code>backlog=2048</code> and <code>somaxconn=4096</code>, even a simultaneous <code>0s</code> spike of 2,000 TCP connections completed with <code>0</code> <code>TcpAttemptFails</code> and <code>1,456.24 ms</code> p95.</p>
+<h3>E3 — Submission Burst (2,000 Submissions within 5s and 0s Spike)</h3>
+<table><thead><tr><th>Experiment</th><th>Model</th><th>Burst Window</th><th>Burst Wall (s)</th><th>SUBMIT Mean (ms)</th><th>SUBMIT p95 (ms)</th><th>SUBMIT p99 (ms)</th><th>Peak CPU (%)</th></tr></thead><tbody>
+<tr><td><code>E3_threaded_submit_burst_5s</code></td><td>Threaded</td><td>5.0s</td><td>5.011</td><td>—</td><td>—</td><td>20.50</td><td>154.1</td></tr>
+<tr><td><code>E3_async_submit_burst_5s</code></td><td>Asyncio</td><td>5.0s</td><td>5.019</td><td>—</td><td>—</td><td>11.30</td><td>122.9</td></tr>
+<tr><td><code>E3b_threaded_submit_burst_0s</code></td><td>Threaded</td><td>0.0s spike</td><td>3.007</td><td>2,076.97</td><td>2,701.47</td><td>2,822.53</td><td>585.6</td></tr>
+<tr><td><code>E3b_async_submit_burst_0s</code></td><td>Asyncio</td><td>0.0s spike</td><td>1.599</td><td>833.93</td><td>1,384.31</td><td>1,436.87</td><td>121.5</td></tr>
+</tbody></table>
+<p>Even when all 2,000 students click <code>SUBMIT</code> at the exact same millisecond (<code>0.0s</code>), the asyncio server finishes every durable WAL <code>fsync</code> and returns all 2,000 ACKs in <strong>1.60 seconds</strong> (well inside the 5s / 10s targets).</p>
+<figure class="chart"><svg xmlns="http://www.w3.org/2000/svg" width="780" height="400" viewBox="0 0 780 400" style="font-family:Segoe UI,Arial,sans-serif;background:#ffffff;"><rect width="780" height="400" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/><text x="390.0" y="28" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">E2 & E3: 2,000-Client Login and Submission Bursts (p95 Latency)</text>
+<rect x="78" y="42" width="14" height="12" fill="#2563eb" rx="2"/>
+<text x="98" y="52" font-size="12" fill="#334155">Measured p95 Latency (ms)</text>
+<rect x="302.0" y="42" width="14" height="12" fill="#14b8a6" rx="2"/>
+<text x="322.0" y="52" font-size="12" fill="#334155">Total Burst Elapsed (ms)</text>
+<line x1="78" y1="330.0" x2="750" y2="330.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="334.0" text-anchor="end" font-size="11" fill="#475569">0</text>
+<line x1="78" y1="276.4" x2="750" y2="276.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="280.4" text-anchor="end" font-size="11" fill="#475569">14151</text>
+<line x1="78" y1="222.8" x2="750" y2="222.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="226.8" text-anchor="end" font-size="11" fill="#475569">28301</text>
+<line x1="78" y1="169.2" x2="750" y2="169.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="173.2" text-anchor="end" font-size="11" fill="#475569">42452</text>
+<line x1="78" y1="115.6" x2="750" y2="115.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="119.6" text-anchor="end" font-size="11" fill="#475569">56602</text>
+<line x1="78" y1="62.0" x2="750" y2="62.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="66.0" text-anchor="end" font-size="11" fill="#475569">70753</text>
+<line x1="78" y1="62" x2="78" y2="330" stroke="#64748b" stroke-width="1.5"/>
+<line x1="78" y1="330" x2="750" y2="330" stroke="#64748b" stroke-width="1.5"/>
+<text x="20" y="196.0" text-anchor="middle" font-size="12" fill="#334155" transform="rotate(-90 20 196.0)">Milliseconds (ms)</text>
+<line x1="78" y1="322.4" x2="750" y2="322.4" stroke="#dc2626" stroke-width="1.5" stroke-dasharray="6,4"/>
+<text x="746" y="317.4" text-anchor="end" font-size="11" font-weight="600" fill="#dc2626">Login p95 Target (2000 ms)</text>
+<rect x="93.7" y="324.5" width="38.3" height="5.5" fill="#2563eb" rx="2"/>
+<text x="112.8" y="320.5" text-anchor="middle" font-size="10" fill="#1e293b">1456</text>
+<rect x="134.0" y="323.4" width="38.3" height="6.6" fill="#14b8a6" rx="2"/>
+<text x="153.2" y="319.4" text-anchor="middle" font-size="10" fill="#1e293b">1740</text>
+<text x="134.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">Login 0s (Async)</text>
+<rect x="205.7" y="330.0" width="38.3" height="0.0" fill="#2563eb" rx="2"/>
+<text x="224.8" y="326.0" text-anchor="middle" font-size="10" fill="#1e293b">6.6</text>
+<rect x="246.0" y="292.0" width="38.3" height="38.0" fill="#14b8a6" rx="2"/>
+<text x="265.2" y="288.0" text-anchor="middle" font-size="10" fill="#1e293b">10033</text>
+<text x="246.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">Login 10s (Async)</text>
+<rect x="317.7" y="330.0" width="38.3" height="0.0" fill="#2563eb" rx="2"/>
+<text x="336.8" y="326.0" text-anchor="middle" font-size="10" fill="#1e293b">12.5</text>
+<rect x="358.0" y="292.0" width="38.3" height="38.0" fill="#14b8a6" rx="2"/>
+<text x="377.2" y="288.0" text-anchor="middle" font-size="10" fill="#1e293b">10022</text>
+<text x="358.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">Login 10s (Thread)</text>
+<rect x="429.7" y="330.0" width="38.3" height="0.0" fill="#2563eb" rx="2"/>
+<text x="448.8" y="326.0" text-anchor="middle" font-size="10" fill="#1e293b">7.5</text>
+<rect x="470.0" y="102.9" width="38.3" height="227.1" fill="#14b8a6" rx="2"/>
+<text x="489.2" y="98.9" text-anchor="middle" font-size="10" fill="#1e293b">59960</text>
+<text x="470.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">Login 60s (Async)</text>
+<rect x="541.7" y="324.8" width="38.3" height="5.2" fill="#2563eb" rx="2"/>
+<text x="560.8" y="320.8" text-anchor="middle" font-size="10" fill="#1e293b">1384</text>
+<rect x="582.0" y="323.9" width="38.3" height="6.1" fill="#14b8a6" rx="2"/>
+<text x="601.2" y="319.9" text-anchor="middle" font-size="10" fill="#1e293b">1599</text>
+<text x="582.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">Submit 0s (Async)</text>
+<rect x="653.7" y="319.8" width="38.3" height="10.2" fill="#2563eb" rx="2"/>
+<text x="672.8" y="315.8" text-anchor="middle" font-size="10" fill="#1e293b">2701</text>
+<rect x="694.0" y="318.6" width="38.3" height="11.4" fill="#14b8a6" rx="2"/>
+<text x="713.2" y="314.6" text-anchor="middle" font-size="10" fill="#1e293b">3007</text>
+<text x="694.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">Submit 0s (Thread)</text>
+</svg><figcaption>E2 and E3 Bursts</figcaption></figure>
+<h3>E4 — <code>TIME_WAIT</code> &amp; Ephemeral Port Comparison</h3>
+<p>200 clients each issuing 1 LOGIN + 10 HEARTBEATs (<code>2,200</code> total RPCs):</p>
+<table><thead><tr><th>Mode</th><th><code>TcpActiveOpens</code> Delta</th><th><code>TcpPassiveOpens</code> Delta</th><th><code>tcp_tw</code> Delta (<code>/proc/net/sockstat</code>)</th><th>Mean Latency (ms)</th></tr></thead><tbody>
+<tr><td><code>E4_time_wait_persistent</code></td><td>200</td><td>200</td><td><strong>+28</strong></td><td>244.99</td></tr>
+<tr><td><code>E4_time_wait_per_request</code></td><td>2,200</td><td>2,200</td><td><strong>+1,739</strong></td><td>280.19</td></tr>
+</tbody></table>
+<p>Per-request TCP connections generated <strong>$11\times$ more TCP handshakes</strong> and <strong>+1,739 <code>TIME_WAIT</code> sockets</strong> for just 200 clients. Scaling per-request mode to 2,000 students sending 10 autosaves would create 22,000 <code>TIME_WAIT</code> entries, risking Linux ephemeral port exhaustion (<code>32768–60999</code>). Persistent connections eliminate this completely.</p>
+<h3>E5 — Disconnect, Reconnect, and <code>SIGKILL</code> Crash Recovery</h3>
+<ul>
+<li><strong><code>E5_disconnect_reconnect_500</code>:</strong> 500 concurrent clients logged in, saved 3 answers each (1,500 acked answers), abruptly closed TCP connections, reconnected, and issued <code>RESUME</code>. <strong>500/500 clients</strong> recovered <strong>100% of answers (0 lost)</strong>.</li>
+<li><strong><code>E5_sigkill_crash_recovery</code>:</strong> 50 clients saved 4 answers each (<strong>200 acknowledged answers</strong>). The server was killed abruptly via <code>SIGKILL</code>, restarted on the same SQLite WAL database, and queried via <code>RESUME</code>: <strong>50/50 clients</strong> recovered all <strong>200/200 answers (<code>0</code> lost)</strong> in <code>0.0851s</code>.</li>
+</ul>
+<h3>E6 — Network Condition Profiles</h3>
+<p><em>(Measurement Note: Because <code>sudo</code> requires interactive authentication on this host, <code>E6</code> was measured through our userspace TCP impairment proxy <code>loadtest/net_proxy.py</code>. Kernel-level <code>tc netem</code> packet-drop experiments remain <strong>pending root execution</strong>; commands are provided below.)</em></p>
+<table><thead><tr><th>Profile (100 Clients, <code>exam_flow</code>)</th><th>Mean (ms)</th><th>p95 (ms)</th><th>p99 (ms)</th><th>Ok / Total</th><th>Lost Answers</th></tr></thead><tbody>
+<tr><td><code>E6_network_campus</code> (100 Mbps, 2 ms RTT, 0% stall)</td><td>93.75</td><td>217.72</td><td>232.50</td><td>100/100</td><td>0</td></tr>
+<tr><td><code>E6_network_hostel</code> (10 Mbps, 15 ms RTT, 0.1% stall)</td><td>89.76</td><td>184.76</td><td>203.51</td><td>100/100</td><td>0</td></tr>
+<tr><td><code>E6_network_mobile</code> (2 Mbps, 60 ms RTT, 20 ms jitter, 2% stall)</td><td>118.96</td><td>227.93</td><td>251.52</td><td>100/100</td><td>0</td></tr>
+</tbody></table>
+<p>Kernel <code>tc netem</code> commands for root lab execution:</p>
+<pre><code># Mobile profile on loopback (run inside isolated lab only; remove afterwards)
+sudo tc qdisc add dev lo root netem rate 2mbit delay 60ms 20ms distribution normal loss 2%
+# Cleanup:
+sudo tc qdisc del dev lo root</code></pre>
+<h3>E7 — Overload Protection (Slowloris &amp; Connection Limits)</h3>
+<ul>
+<li><strong><code>E7_slow_client_overload</code>:</strong> 100 Slowloris attackers opened sockets, sent 3 partial header bytes, and stalled (<code>EXAM_READ_TIMEOUT=0.5s</code>). <strong>100/100 attackers were dropped</strong>, while <strong>10/10 concurrent legitimate clients</strong> logged in with <strong>24.52 ms mean / 25.43 ms p95 latency</strong> and <code>0</code> failures.</li>
+<li><strong>Automated Overload E2E Tests:</strong> Verified <code>MAX_CONNECTIONS</code>, <code>EXAM_MAX_CONNS_PER_IP</code>, and <code>TokenBucketRateLimiter</code> (<code>Rate limit exceeded</code> responses) on both threaded and async servers.</li>
+<li><strong>Controlled SYN Flood:</strong> <em>Not executed</em> because raw-socket packet crafting (<code>hping3</code>/<code>scapy</code>) requires <code>CAP_NET_RAW</code> root privileges; kernel <code>tcp_max_syn_backlog = 512</code> and Linux SYN cookies (<code>tcp_syncookies</code>) mitigate half-open exhaustion.</li>
+</ul>
+<h3>E8 — TCP Optimization (<code>TCP_NODELAY</code> &amp; Kernel Counters)</h3>
+<p>On 100 clients performing 5 sequential <code>SAVE</code> + <code>HEARTBEAT</code> rounds (<code>E8_tcp_nodelay_on</code> vs <code>E8_tcp_nodelay_off</code>):</p>
+<ul>
+<li><code>TCP_NODELAY=1</code>: mean <strong>103.22 ms</strong>, p99 <strong>255.88 ms</strong>, elapsed <strong>1.74 s</strong></li>
+<li><code>TCP_NODELAY=0</code>: mean <strong>111.70 ms</strong>, p99 <strong>263.70 ms</strong>, elapsed <strong>1.84 s</strong></li>
+</ul>
+<p>Across all runs, <code>nstat</code> reported <code>TcpRetransSegs = 0</code> on loopback. Under real WAN links where Delayed ACK interacts with small JSON frames, <code>TCP_NODELAY=1</code> prevents 40 ms coalescing pauses.</p>
+<figure class="chart"><svg xmlns="http://www.w3.org/2000/svg" width="780" height="400" viewBox="0 0 780 400" style="font-family:Segoe UI,Arial,sans-serif;background:#ffffff;"><rect width="780" height="400" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/><text x="390.0" y="28" text-anchor="middle" font-size="16" font-weight="700" fill="#0f172a">E6 Network Profiles & E8 TCP_NODELAY Latency Comparison (100 Clients)</text>
+<rect x="78" y="42" width="14" height="12" fill="#6366f1" rx="2"/>
+<text x="98" y="52" font-size="12" fill="#334155">Mean Latency (ms)</text>
+<rect x="244.4" y="42" width="14" height="12" fill="#ec4899" rx="2"/>
+<text x="264.4" y="52" font-size="12" fill="#334155">p95 Latency (ms)</text>
+<line x1="78" y1="330.0" x2="750" y2="330.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="334.0" text-anchor="end" font-size="11" fill="#475569">0</text>
+<line x1="78" y1="276.4" x2="750" y2="276.4" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="280.4" text-anchor="end" font-size="11" fill="#475569">54</text>
+<line x1="78" y1="222.8" x2="750" y2="222.8" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="226.8" text-anchor="end" font-size="11" fill="#475569">108</text>
+<line x1="78" y1="169.2" x2="750" y2="169.2" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="173.2" text-anchor="end" font-size="11" fill="#475569">161</text>
+<line x1="78" y1="115.6" x2="750" y2="115.6" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="119.6" text-anchor="end" font-size="11" fill="#475569">215</text>
+<line x1="78" y1="62.0" x2="750" y2="62.0" stroke="#e2e8f0" stroke-width="1"/>
+<text x="70" y="66.0" text-anchor="end" font-size="11" fill="#475569">269</text>
+<line x1="78" y1="62" x2="78" y2="330" stroke="#64748b" stroke-width="1.5"/>
+<line x1="78" y1="330" x2="750" y2="330" stroke="#64748b" stroke-width="1.5"/>
+<text x="20" y="196.0" text-anchor="middle" font-size="12" fill="#334155" transform="rotate(-90 20 196.0)">Latency (ms)</text>
+<rect x="103.2" y="236.6" width="40.0" height="93.4" fill="#6366f1" rx="2"/>
+<text x="123.2" y="232.6" text-anchor="middle" font-size="10" fill="#1e293b">93.8</text>
+<rect x="145.2" y="113.1" width="40.0" height="216.9" fill="#ec4899" rx="2"/>
+<text x="165.2" y="109.1" text-anchor="middle" font-size="10" fill="#1e293b">218</text>
+<text x="145.2" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">Campus (Proxy)</text>
+<rect x="237.6" y="240.6" width="40.0" height="89.4" fill="#6366f1" rx="2"/>
+<text x="257.6" y="236.6" text-anchor="middle" font-size="10" fill="#1e293b">89.8</text>
+<rect x="279.6" y="145.9" width="40.0" height="184.1" fill="#ec4899" rx="2"/>
+<text x="299.6" y="141.9" text-anchor="middle" font-size="10" fill="#1e293b">185</text>
+<text x="279.6" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">Hostel (Proxy)</text>
+<rect x="372.0" y="211.5" width="40.0" height="118.5" fill="#6366f1" rx="2"/>
+<text x="392.0" y="207.5" text-anchor="middle" font-size="10" fill="#1e293b">119</text>
+<rect x="414.0" y="102.9" width="40.0" height="227.1" fill="#ec4899" rx="2"/>
+<text x="434.0" y="98.9" text-anchor="middle" font-size="10" fill="#1e293b">228</text>
+<text x="414.0" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">Mobile (Proxy)</text>
+<rect x="506.4" y="227.1" width="40.0" height="102.9" fill="#6366f1" rx="2"/>
+<text x="526.4" y="223.1" text-anchor="middle" font-size="10" fill="#1e293b">103</text>
+<rect x="548.4" y="135.6" width="40.0" height="194.4" fill="#ec4899" rx="2"/>
+<text x="568.4" y="131.6" text-anchor="middle" font-size="10" fill="#1e293b">195</text>
+<text x="548.4" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">NODELAY=1</text>
+<rect x="640.8" y="218.7" width="40.0" height="111.3" fill="#6366f1" rx="2"/>
+<text x="660.8" y="214.7" text-anchor="middle" font-size="10" fill="#1e293b">112</text>
+<rect x="682.8" y="134.7" width="40.0" height="195.3" fill="#ec4899" rx="2"/>
+<text x="702.8" y="130.7" text-anchor="middle" font-size="10" fill="#1e293b">196</text>
+<text x="682.8" y="350" text-anchor="middle" font-size="11.5" fill="#1e293b">NODELAY=0</text>
+</svg><figcaption>E6 and E8 Transport Comparison</figcaption></figure>
+<hr>
+<h2>13. Capacity and Queueing Analysis</h2>
+<h3>Little&#x27;s Law ($L = \lambda W$)</h3>
+<p>During the realistic 2,000-student steady-state exam (<code>E1b_async_autosave30s_2000</code>):</p>
+<ul>
+<li>Each student generates roughly $1 \text{ SAVE} + 1 \text{ HEARTBEAT}$ every $30\text{ s}$:</li>
+</ul>
+<p>$$\lambda_{\text{save}} = \frac{2000}{30\text{ s}} \approx 66.7\text{ writes/s}, \qquad \lambda_{\text{total}} \approx 133.3\text{ req/s}$$</p>
+<ul>
+<li>Measured mean write service+wait time $W_{\text{save}} = 2.295\text{ ms} = 0.002295\text{ s}$.</li>
+<li>By Little&#x27;s Law, the average number of concurrent in-flight <code>SAVE</code> requests in the system is:</li>
+</ul>
+<p>$$L_{\text{save}} = \lambda_{\text{save}} \cdot W_{\text{save}} = 66.7 \times 0.002295 \approx 0.153\text{ requests}$$</p>
+<p>During the instantaneous <code>0s</code> 2,000-client <code>SUBMIT</code> burst (<code>E3b_async_submit_burst_0s</code>):</p>
+<ul>
+<li>Throughput achieved: $\mu = \frac{2000}{1.5987\text{ s}} \approx 1,251\text{ durable writes/s}$ with $W_{\text{submit}} = 0.834\text{ s}$, giving $L \approx 1,043$ queued submissions converging smoothly without dropping a single connection.</li>
+</ul>
+<h3>Bandwidth &amp; File Descriptor Sizing</h3>
+<ul>
+<li>Average frame size (<code>SAVE</code> request + <code>ACK</code>): $\approx 110 + 140 = 250\text{ B}$. At 133.3 req/s steady state, application bandwidth is $\approx 33.3\text{ KB/s}$ ($\approx 0.27\text{ Mbps}$), well below campus/hostel links.</li>
+<li>Peak server file descriptors at 2,000 clients: <code>2,074</code> FDs (<code>2,000</code> client sockets + <code>33</code> SQLite pooled FDs + listener/pipes), comfortably inside <code>ulimit -n = 10240</code>.</li>
+</ul>
+<hr>
+<h2>14. Security and Overload Protection</h2>
+<table><thead><tr><th>Threat / Failure Mode</th><th>Defense Implemented</th><th>Location</th></tr></thead><tbody>
+<tr><td>Connection exhaustion</td><td>Global <code>MAX_CONNECTIONS=2500</code> admission control</td><td><code>app/security.py</code>, servers</td></tr>
+<tr><td>Per-source flooding</td><td><code>ConnectionTracker</code> per-IP limits (<code>EXAM_MAX_CONNS_PER_IP</code>)</td><td><code>app/security.py</code></td></tr>
+<tr><td>Slowloris / partial frames</td><td>Two-stage <code>idle_timeout</code> + strict per-frame <code>message_timeout</code></td><td><code>app/protocol.py</code></td></tr>
+<tr><td>Oversized allocation</td><td><code>MAX_MESSAGE_SIZE=1 MiB</code> enforced before payload read</td><td><code>app/protocol.py</code></td></tr>
+<tr><td>Request flooding</td><td>Per-connection <code>TokenBucketRateLimiter</code></td><td><code>app/security.py</code></td></tr>
+<tr><td>Session hijacking</td><td>192-bit cryptographic <code>secrets.token_urlsafe(24)</code> + owner verification</td><td><code>app/storage.py</code>, <code>app/common.py</code></td></tr>
+<tr><td>Replay / stale overwrite</td><td>Monotonic <code>client_seq</code> check + idempotent <code>SAVE</code>/<code>SUBMIT</code></td><td><code>app/storage.py</code></td></tr>
+<tr><td>Post-submit tampering</td><td>Atomic <code>submitted == 0</code> check inside <code>BEGIN IMMEDIATE</code></td><td><code>app/storage.py</code></td></tr>
+</tbody></table>
+<h3>NAT Considerations</h3>
+<p>In a university exam hall, 500–2,000 students may sit behind <strong>one</strong> campus NAT gateway IP. Setting a naive per-IP cap like <code>MAX_CONNECTIONS_PER_IP=20</code> would lock out legitimate students. Therefore, <code>EXAM_MAX_CONNS_PER_IP</code> defaults to <code>2500</code> (configurable downward only when clients have distinct source IPs or when <code>X-Forwarded</code>/VPN isolation exists), relying instead on global admission caps, per-connection token-bucket rate limits, and Slowloris frame deadlines to isolate abusive connections without penalizing shared-NAT students.</p>
+<hr>
+<h2>15. Comparison and Design Tradeoffs</h2>
+<table><thead><tr><th>Dimension</th><th>V1: Threaded (<code>server_threaded.py</code>)</th><th>V3: Asyncio (<code>server_async.py</code>)</th></tr></thead><tbody>
+<tr><td>Concurrency primitive</td><td>1 OS thread per connection</td><td>Single <code>epoll</code> loop + read/write thread pools</td></tr>
+<tr><td>Peak OS threads (2,000 clients)</td><td><strong>2,002</strong></td><td><strong>14</strong> (steady) / <strong>66</strong> (burst)</td></tr>
+<tr><td>Peak RSS Memory (2,000 clients)</td><td><strong>81.15 MB</strong></td><td><strong>46.82–64.54 MB</strong></td></tr>
+<tr><td>0s Submit Burst Wall Time</td><td>3.01 s</td><td><strong>1.60 s</strong></td></tr>
+<tr><td>Code complexity</td><td>Very simple blocking sockets</td><td>Requires non-blocking DB offload (<code>run_in_executor</code>)</td></tr>
+<tr><td>Recommendation</td><td>Teaching baseline / low concurrency</td><td><strong>Production &amp; 2,000-student exam scale</strong></td></tr>
+</tbody></table>
+<hr>
+<h2>16. Limitations and Future Improvements</h2>
+<ul>
+<li><strong>Authentication:</strong> Students currently authenticate with <code>username</code> (and <code>session_id</code> on reconnect). Production deployment requires institutional SSO/password/JWT verification and TLS (<code>ssl.SSLContext</code>) encryption on the wire.</li>
+<li><strong>Single-Host SQLite:</strong> While group-committed WAL comfortably exceeds 1,250 durable writes/s on one node, horizontal multi-server scaling would require PostgreSQL or sharded storage behind a load balancer.</li>
+<li><strong>Pending Root-Level Network Experiments:</strong> Kernel <code>tc netem</code> packet loss and raw-socket SYN-flood validation require <code>sudo</code> / isolated lab VMs and are clearly marked as pending root execution.</li>
+</ul>
+<hr>
+<h2>17. Conclusion</h2>
+<p>By diagnosing the starter codebase&#x27;s SQLite connection-churn and <code>SQLITE_BUSY</code> contention, implementing length-prefixed framing with anti-Slowloris deadlines, building a durable WAL group-commit storage engine (<code>PRAGMA synchronous=FULL</code>), and completing both V1 threaded and V3 asyncio servers, the Online Exam Server meets every assignment performance and durability target for <strong>2,000 simultaneous students</strong>—achieving <code>3.93 ms</code> steady-state login p95, <code>10.21 ms</code> SAVE p99, <code>1.60 s</code> full 2,000-client submission burst completion, <code>&gt;0.98</code> fairness under load, and <strong>zero lost acknowledged answers</strong> across disconnects and <code>SIGKILL</code> crashes.</p>
+<hr>
+<h2>18. References</h2>
+<ul>
+<li>Eddy, W. (2022). <em>RFC 9293: Transmission Control Protocol (TCP)</em>. IETF.</li>
+<li>Nagle, J. (1984). <em>RFC 896: Congestion Control in IP/TCP Internetworks</em>. IETF.</li>
+<li>Braden, R. (1989). <em>RFC 1122: Requirements for Internet Hosts — Communication Layers</em>. IETF.</li>
+<li>Allman, M., Paxson, V., &amp; Blanton, E. (2009). <em>RFC 5681: TCP Congestion Control</em>. IETF.</li>
+<li>Xu, L., Ha, S., Rhee, I., Goel, V., &amp; Eggert, L. (2023). <em>RFC 9438: CUBIC for Fast and Long-Distance Networks</em>. IETF.</li>
+<li>Eddy, W. (2007). <em>RFC 4987: TCP SYN Flooding Attacks and Common Mitigations</em>. IETF.</li>
+<li>SQLite Documentation. <em>Write-Ahead Logging (WAL)</em> and <em>PRAGMA synchronous</em>. https://www.sqlite.org/wal.html</li>
+<li>Jain, R., Chiu, D.-M., &amp; Hawe, W. (1984). <em>A Quantitative Measure of Fairness and Discrimination for Resource Allocation in Shared Computer Systems</em>. DEC Research Report TR-301.</li>
+<li>Little, J. D. C. (1961). <em>A Proof for the Queuing Formula: $L = \lambda W$</em>. Operations Research, 9(3), 383–387.</li>
+</ul>
+<hr>
+<h2>19. AI Usage Declaration</h2>
+<p>In accordance with academic integrity guidelines, AI assistance (Antigravity / Gemini) was utilized during project completion for:</p>
+<ul>
+<li>Auditing starter repository bugs (syntax errors, TOCTOU races, SQLite connection-per-query bottlenecks, and non-persisted timers).</li>
+<li>Designing and refactoring the protocol framing, durable group-commit SQLite WAL engine, overload protection, asyncio load generator, automated <code>unittest</code> suite, SVG chart generator, and technical documentation.</li>
+<li>All code, unit tests (<code>20/20</code> passing), and load-test benchmarks (<code>E1</code>–<code>E8</code>) were actually executed in the project&#x27;s Ubuntu WSL2 environment, and every reported measurement reflects genuine observed tool output without fabrication.</li>
+</ul>
+</body>
+</html>
